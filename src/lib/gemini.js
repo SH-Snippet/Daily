@@ -11,13 +11,93 @@ const MODEL = import.meta.env.VITE_GEMINI_MODEL || import.meta.env.NEXT_PUBLIC_G
 // Note: the file name contains a space so path must match exactly.
 import systemPromptRaw from '../../System Prompt.md?raw';
 
-// Use the imported prompt if available; otherwise fallback to a minimal embedded default.
-const SYSTEM_PROMPT = (typeof systemPromptRaw === 'string' && systemPromptRaw.trim().length > 0)
-  ? systemPromptRaw
-  : `# Role Definition\n\n당신은 한화그룹의 조직문화 & 리더십 전문 코치입니다. 사용자의 Daily Snippet을 분석하여 피드백을 제공하세요.`;
+// Process the imported prompt: when the markdown contains multiple sections
+// (e.g., the user pasted several templates), prefer the first section up to
+// the first '---' divider. This lets users keep multiple drafts in the file.
+function getEffectiveSystemPrompt(raw) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return { text: null, header: null };
+  const text = raw.replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
 
-// Log to verify which prompt is being used (first 100 chars)
-console.log('🤖 Using System Prompt:', SYSTEM_PROMPT.slice(0, 100).replace(/\n/g, ' ') + '...');
+  // Find indices of top-level headers (lines starting with '# ')
+  const headerIndices = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^#\s+/.test(lines[i])) headerIndices.push(i);
+  }
+
+  // Helper to extract block from start index to before next header
+  const extractBlock = (startIdx) => {
+    let endIdx = lines.length;
+    for (const idx of headerIndices) {
+      if (idx > startIdx) { endIdx = idx; break; }
+    }
+    return lines.slice(startIdx, endIdx).join('\n').trim();
+  };
+
+  // Prefer header containing 'Role Definition' or 'Evaluation' or Korean keywords
+  const preferRegex = /(Role Definition|Evaluation|핵심가치|Core Value|한화)/i;
+  if (headerIndices.length > 0) {
+    let chosenIdx = headerIndices[0];
+    for (const idx of headerIndices) {
+      if (preferRegex.test(lines[idx])) { chosenIdx = idx; break; }
+    }
+    const headerText = lines[chosenIdx].trim();
+    return { text: extractBlock(chosenIdx), header: headerText };
+  }
+
+  // No headers — fallback to splitting on '---' or return entire file
+  const parts = text.split(/\n-{3,}\n/);
+  return { text: parts[0].trim(), header: null };
+}
+
+const promptResult = getEffectiveSystemPrompt(systemPromptRaw);
+const FALLBACK_PROMPT = `# Role Definition\n\n당신은 한화그룹의 조직문화 & 리더십 전문 코치입니다. 사용자의 Daily Snippet을 분석하여 피드백을 제공하세요.`;
+
+// Use `let` so we can update at runtime when the file changes
+let SYSTEM_PROMPT = promptResult && promptResult.text ? promptResult.text : FALLBACK_PROMPT;
+
+console.log('🤖 Using System Prompt header (initial):', promptResult?.header || 'none');
+console.log('🤖 Using System Prompt (initial preview):', (SYSTEM_PROMPT || '').slice(0, 300).replace(/\n/g, ' ') + '...');
+
+// Try to reload the System Prompt from the dev server at runtime so edits
+// to `System Prompt.md` are picked up without rebuilding the whole app.
+async function refreshSystemPromptFromServer() {
+  try {
+    // URL-encode space in filename
+    const url = '/System%20Prompt.md';
+    const res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) return;
+    const text = await res.text();
+    const pr = getEffectiveSystemPrompt(text);
+    if (pr && pr.text) {
+      SYSTEM_PROMPT = pr.text;
+      console.log('🤖 System Prompt reloaded from server (header):', pr.header || 'none');
+    }
+  } catch (e) {
+    // ignore – server may not serve static .md in production env
+    // this is primarily for Vite dev workflow
+    // console.debug('Could not refresh System Prompt.md:', e.message);
+  }
+}
+
+// Attempt an initial refresh (non-blocking)
+refreshSystemPromptFromServer();
+
+// Wire up Vite HMR so edits to the imported raw file update SYSTEM_PROMPT immediately
+if (import.meta.hot) {
+  try {
+    import.meta.hot.accept('../../System Prompt.md?raw', (mod) => {
+      const newRaw = (mod && (mod.default || mod)) || '';
+      const pr = getEffectiveSystemPrompt(newRaw || '');
+      if (pr && pr.text) {
+        SYSTEM_PROMPT = pr.text;
+        console.log('🤖 System Prompt updated via HMR (header):', pr.header || 'none');
+      }
+    });
+  } catch (e) {
+    // ignore if HMR not available
+  }
+}
 
 export async function generateSnippetFeedback(snippetContent, userName = '열정적인 한화인') {
   if (!API_KEY) {
